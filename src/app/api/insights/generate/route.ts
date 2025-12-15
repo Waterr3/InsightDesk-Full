@@ -29,7 +29,7 @@ export async function POST(req: NextRequest) {
       messages: [
         {
           role: "system",
-          content: "You are an AI analyst, return a short actionable insight (3–6 sentences)",
+          content: "You are an AI analyst. Return a short actionable insight (3-6 sentences).",
         },
         { role: "user", content: prompt },
       ],
@@ -49,3 +49,4 @@ export async function POST(req: NextRequest) {
     );
   }
 }
+

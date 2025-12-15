@@ -1,14 +1,14 @@
-﻿"use client";
+"use client";
 
 import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
-import { supabase } from "@/lib/supabaseClient";
 
 type Project = {
   id: string;
   name: string;
   created_at: string;
   client_id: string | null;
+  share_expires_at: string | null;
   clients?: { name: string }[] | null;
 };
 
@@ -26,10 +26,6 @@ function normalizeTags(tags: Insight["tags"]): string {
   return tags;
 }
 
-function getClientName(clients: Project["clients"]) {
-  return clients?.[0]?.name;
-}
-
 export default function SharePage() {
   const params = useParams<{ token: string }>();
   const token = Array.isArray(params.token) ? params.token[0] : params.token;
@@ -43,46 +39,31 @@ export default function SharePage() {
   const [textFilter, setTextFilter] = useState("");
 
   useEffect(() => {
-    if (!token) return; // nothing to load yet
+    if (!token) return;
 
     const load = async () => {
       setLoading(true);
       setError(null);
 
       try {
-        const { data: projectData, error: projectError } = await supabase
-          .from("projects")
-          .select("id, name, created_at, client_id, clients(name)")
-          .eq("share_token", token)
-          .eq("share_enabled", true)
-          .single();
+        const res = await fetch(`/api/share/${encodeURIComponent(token)}`);
+        const json = (await res.json().catch(() => ({}))) as {
+          project?: Project;
+          insights?: Insight[];
+          error?: string;
+        };
 
-        if (projectError || !projectData) {
-          console.error(projectError);
-          setError("This link is invalid or sharing has been disabled.");
+        if (!res.ok) {
+          setError(json.error || "This link is invalid or has expired.");
           setProject(null);
           setInsights([]);
           return;
         }
 
-        setProject(projectData as Project);
-
-        const { data: insightsData, error: insightsError } = await supabase
-          .from("insights")
-          .select("id, content, status, tags, created_at")
-          .eq("project_id", projectData.id)
-          .order("created_at", { ascending: false });
-
-        if (insightsError) {
-          console.error(insightsError);
-          setError("Failed to load insights.");
-          setInsights([]);
-          return;
-        }
-
-        setInsights((insightsData || []) as Insight[]);
+        setProject(json.project ?? null);
+        setInsights((json.insights ?? []) as Insight[]);
       } catch (err) {
-        console.error(err);
+        console.error("Error loading shared project", err);
         setError("Unexpected error while loading project.");
         setProject(null);
         setInsights([]);
@@ -127,7 +108,8 @@ export default function SharePage() {
               <h1 className="app-title">{project.name}</h1>
               <p className="app-subtitle">
                 Created: {new Date(project.created_at).toLocaleString()}
-                {lastActivity && <> · Last activity: {new Date(lastActivity).toLocaleString()}</>}
+                {lastActivity ? ` | Last activity: ${new Date(lastActivity).toLocaleString()}` : ""}
+                {project.share_expires_at ? ` | Expires: ${new Date(project.share_expires_at).toLocaleString()}` : ""}
               </p>
               {project.clients && project.clients[0]?.name && (
                 <p className="app-subtitle">Client: {project.clients[0].name}</p>
@@ -136,12 +118,16 @@ export default function SharePage() {
           </header>
 
           <section className="card card-muted" style={{ marginBottom: 16 }}>
-            <h3 className="app-title" style={{ fontSize: "16px" }}>Project metrics</h3>
+            <h3 className="app-title" style={{ fontSize: "16px" }}>
+              Project metrics
+            </h3>
             <p className="app-subtitle">Insights: {totalInsights}</p>
           </section>
 
           <section className="card" style={{ marginTop: 16 }}>
-            <h3 className="app-title" style={{ fontSize: "16px" }}>Filters</h3>
+            <h3 className="app-title" style={{ fontSize: "16px" }}>
+              Filters
+            </h3>
             <div style={{ display: "flex", gap: "12px", flexWrap: "wrap", marginTop: "8px" }}>
               <label className="field-label">
                 Status
@@ -175,7 +161,11 @@ export default function SharePage() {
             {filteredInsights.map((insight) => {
               const status = insight.status || "unknown";
               const badgeClass =
-                status === "resolved" ? "badge badge-resolved" : status === "open" ? "badge badge-open" : "badge";
+                status === "resolved"
+                  ? "badge badge-resolved"
+                  : status === "open"
+                    ? "badge badge-open"
+                    : "badge";
               const normalizedTags = normalizeTags(insight.tags);
               return (
                 <article className="card" key={insight.id} style={{ marginBottom: 12 }}>
@@ -198,3 +188,4 @@ export default function SharePage() {
     </div>
   );
 }
+

@@ -1,8 +1,9 @@
 "use client";
 
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import type { PostgrestError } from "@supabase/supabase-js";
 import { supabase } from "@/lib/supabaseClient";
 
 type Client = {
@@ -14,20 +15,77 @@ type Client = {
   notes?: string | null;
 };
 
+type ProjectLinkRow = {
+  id: string;
+  client_id: string | null;
+};
+
+type ReviewRow = {
+  project_id: string | null;
+  rating: number | null;
+};
+
+type ClientSummaryState = {
+  status: "idle" | "loading" | "ready" | "error";
+  summary?: string;
+  model?: string;
+  totalReviews?: number;
+  error?: string;
+};
+
+type ReviewMetrics = {
+  total: number;
+  avg: number;
+  distribution: { rating: 1 | 2 | 3 | 4 | 5; count: number }[];
+};
+
 const OPTIONAL_CLIENT_COLUMNS = ["company", "email", "notes"] as const;
 
 function isMissingOptionalClientColumnError(message: string | undefined) {
   if (!message) return false;
-  return OPTIONAL_CLIENT_COLUMNS.some((col) => {
-    if (message.includes(`Could not find the '${col}' column of 'clients'`)) return true;
-    if (message.includes(`column clients.${col} does not exist`)) return true;
-    return false;
-  });
+  return OPTIONAL_CLIENT_COLUMNS.some((col) => message.includes(`Could not find the '${col}' column of 'clients'`));
+}
+
+function isMissingReviewsSchemaError(error: PostgrestError | null) {
+  if (!error) return false;
+  const message = error.message ?? "";
+  const code = error.code ?? "";
+
+  if (code === "42P01" || code === "PGRST205" || code === "42703") return true;
+  if (message.includes("Could not find the 'reviews' table")) return true;
+  if (message.includes("Could not find the 'rating' column of 'reviews'")) return true;
+  if (message.includes("Could not find the 'project_id' column of 'reviews'")) return true;
+  if (message.includes("Could not find the 'user_id' column of 'reviews'")) return true;
+  return false;
+}
+
+function isMissingProjectsClientLinkSchemaError(error: PostgrestError | null) {
+  if (!error) return false;
+  const message = error.message ?? "";
+  const code = error.code ?? "";
+
+  if (code === "PGRST205" || code === "42703") return true;
+  if (message.includes("Could not find the 'client_id' column of 'projects'")) return true;
+  return false;
+}
+
+function computeReviewMetrics(ratings: Array<1 | 2 | 3 | 4 | 5>): ReviewMetrics {
+  const total = ratings.length;
+  const sum = ratings.reduce((acc, value) => acc + value, 0);
+  const avg = total > 0 ? sum / total : 0;
+
+  const distribution = ([1, 2, 3, 4, 5] as const).map((rating) => ({
+    rating,
+    count: ratings.filter((r) => r === rating).length,
+  }));
+
+  return { total, avg, distribution };
 }
 
 export default function ClientsPage() {
   const router = useRouter();
 
+  const [userId, setUserId] = useState<string | null>(null);
   const [clients, setClients] = useState<Client[]>([]);
   const [name, setName] = useState("");
   const [company, setCompany] = useState("");
@@ -40,6 +98,126 @@ export default function ClientsPage() {
 
   const [supportsClientDetails, setSupportsClientDetails] = useState(true);
   const [schemaWarning, setSchemaWarning] = useState<string | null>(null);
+  const [clientSummaries, setClientSummaries] = useState<Record<string, ClientSummaryState>>({});
+
+  const [clientProjectCounts, setClientProjectCounts] = useState<Record<string, number>>({});
+  const [clientReviewMetrics, setClientReviewMetrics] = useState<Record<string, ReviewMetrics>>({});
+  const [reviewAnalyticsLoading, setReviewAnalyticsLoading] = useState(false);
+  const [reviewAnalyticsWarning, setReviewAnalyticsWarning] = useState<string | null>(null);
+  const [reviewAnalyticsError, setReviewAnalyticsError] = useState<string | null>(null);
+
+  const loadClientReviewAnalytics = useCallback(async (uid: string, currentClients: Client[]) => {
+    if (currentClients.length === 0) {
+      setClientProjectCounts({});
+      setClientReviewMetrics({});
+      setReviewAnalyticsWarning(null);
+      setReviewAnalyticsError(null);
+      return;
+    }
+
+    setReviewAnalyticsLoading(true);
+    setReviewAnalyticsWarning(null);
+    setReviewAnalyticsError(null);
+
+    try {
+      const { data: projectsData, error: projectsError } = await supabase
+        .from("projects")
+        .select("id, client_id")
+        .eq("user_id", uid);
+
+      if (projectsError) {
+        if (isMissingProjectsClientLinkSchemaError(projectsError)) {
+          setReviewAnalyticsWarning(
+            "Your Supabase `projects` table is missing the `client_id` column. Client review analytics are disabled until you add it.",
+          );
+          setClientProjectCounts({});
+          setClientReviewMetrics({});
+          return;
+        }
+
+        setReviewAnalyticsError(projectsError.message);
+        setClientProjectCounts({});
+        setClientReviewMetrics({});
+        return;
+      }
+
+      const clientIds = currentClients.map((c) => c.id);
+      const clientIdSet = new Set(clientIds);
+
+      const projectToClient: Record<string, string> = {};
+      const projectCounts: Record<string, number> = {};
+      const ratingsByClient: Record<string, Array<1 | 2 | 3 | 4 | 5>> = {};
+
+      for (const id of clientIds) {
+        projectCounts[id] = 0;
+        ratingsByClient[id] = [];
+      }
+
+      const projects = (projectsData ?? []) as ProjectLinkRow[];
+      for (const project of projects) {
+        const linkedClientId = project.client_id;
+        if (!linkedClientId || !clientIdSet.has(linkedClientId)) continue;
+        projectToClient[project.id] = linkedClientId;
+        projectCounts[linkedClientId] = (projectCounts[linkedClientId] ?? 0) + 1;
+      }
+
+      setClientProjectCounts(projectCounts);
+
+      const projectIds = Object.keys(projectToClient);
+      if (projectIds.length === 0) {
+        const metrics: Record<string, ReviewMetrics> = {};
+        for (const id of clientIds) {
+          metrics[id] = computeReviewMetrics([]);
+        }
+        setClientReviewMetrics(metrics);
+        return;
+      }
+
+      const { data: reviewsData, error: reviewsError } = await supabase
+        .from("reviews")
+        .select("project_id, rating")
+        .eq("user_id", uid)
+        .in("project_id", projectIds);
+
+      if (reviewsError) {
+        if (isMissingReviewsSchemaError(reviewsError)) {
+          setReviewAnalyticsWarning(
+            "Your Supabase database is missing the `reviews` table (or required columns). Create it to enable analytics (open any project → Reviews page for setup SQL).",
+          );
+          setClientReviewMetrics({});
+          return;
+        }
+
+        setReviewAnalyticsError(reviewsError.message);
+        setClientReviewMetrics({});
+        return;
+      }
+
+      const reviews = (reviewsData ?? []) as ReviewRow[];
+      for (const row of reviews) {
+        const projectId = row.project_id ?? "";
+        const linkedClientId = projectToClient[projectId];
+        if (!linkedClientId) continue;
+
+        const rating = typeof row.rating === "number" ? row.rating : Number(row.rating);
+        if (!Number.isFinite(rating) || rating < 1 || rating > 5) continue;
+        ratingsByClient[linkedClientId]?.push(rating as 1 | 2 | 3 | 4 | 5);
+      }
+
+      const metrics: Record<string, ReviewMetrics> = {};
+      for (const id of clientIds) {
+        metrics[id] = computeReviewMetrics(ratingsByClient[id] ?? []);
+      }
+      setClientReviewMetrics(metrics);
+    } catch (err) {
+      console.error("Error loading client review analytics", err);
+      setReviewAnalyticsError("Failed to load client review analytics.");
+      setClientProjectCounts({});
+      setClientReviewMetrics({});
+    } finally {
+      setReviewAnalyticsLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     const init = async () => {
@@ -59,6 +237,8 @@ export default function ClientsPage() {
           router.push("/auth/login");
           return;
         }
+
+        setUserId(session.user.id);
 
         const extendedSelect = "id, name, company, email, notes, created_at";
         const basicSelect = "id, name, created_at";
@@ -112,6 +292,52 @@ export default function ClientsPage() {
 
     void init();
   }, [router]);
+
+  useEffect(() => {
+    if (!userId) return;
+    void loadClientReviewAnalytics(userId, clients);
+  }, [clients, loadClientReviewAnalytics, userId]);
+
+  const handleGenerateReviewsSummary = async (clientId: string) => {
+    setClientSummaries((prev) => ({
+      ...prev,
+      [clientId]: { status: "loading" },
+    }));
+
+    try {
+      const res = await fetch(`/api/clients/${clientId}/reviews-summary`, { method: "POST" });
+      const json = (await res.json().catch(() => ({}))) as {
+        summary?: string;
+        model?: string;
+        totalReviews?: number;
+        error?: string;
+      };
+
+      if (!res.ok) {
+        setClientSummaries((prev) => ({
+          ...prev,
+          [clientId]: { status: "error", error: json.error || "Failed to generate summary." },
+        }));
+        return;
+      }
+
+      setClientSummaries((prev) => ({
+        ...prev,
+        [clientId]: {
+          status: "ready",
+          summary: json.summary || "",
+          model: json.model,
+          totalReviews: json.totalReviews,
+        },
+      }));
+    } catch (err) {
+      console.error("Failed to generate reviews summary", err);
+      setClientSummaries((prev) => ({
+        ...prev,
+        [clientId]: { status: "error", error: "Failed to generate summary." },
+      }));
+    }
+  };
 
   const handleCreateClient = async (e: FormEvent) => {
     e.preventDefault();
@@ -233,7 +459,7 @@ export default function ClientsPage() {
         </div>
       </header>
 
-      {schemaWarning && (
+      {!supportsClientDetails && schemaWarning && (
         <section className="card" style={{ marginBottom: 20 }}>
           <p className="app-subtitle">{schemaWarning}</p>
           <pre
@@ -331,48 +557,139 @@ export default function ClientsPage() {
       </section>
 
       <section className="card" style={{ marginTop: 20 }}>
-        <h2 className="app-title" style={{ fontSize: 18 }}>
-          Your clients
-        </h2>
+        <div style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
+          <h2 className="app-title" style={{ fontSize: 18, margin: 0 }}>
+            Your clients
+          </h2>
+          <button
+            className="btn btn-ghost"
+            type="button"
+            onClick={() => {
+              if (!userId) return;
+              void loadClientReviewAnalytics(userId, clients);
+            }}
+            disabled={reviewAnalyticsLoading || !userId || clients.length === 0}
+          >
+            {reviewAnalyticsLoading ? "Refreshing..." : "Refresh analytics"}
+          </button>
+        </div>
+
+        {reviewAnalyticsWarning && (
+          <p className="app-subtitle" style={{ marginTop: 10 }}>
+            {reviewAnalyticsWarning}
+          </p>
+        )}
+
+        {reviewAnalyticsError && (
+          <p className="text-danger" style={{ marginTop: 10 }}>
+            {reviewAnalyticsError}
+          </p>
+        )}
 
         {clients.length === 0 && <p className="app-subtitle">No clients yet.</p>}
 
         {clients.length > 0 && (
           <ul style={{ listStyle: "none", padding: 0, marginTop: 12 }}>
-            {clients.map((c) => (
-              <li
-                key={c.id}
-                className="card-muted"
-                style={{
-                  borderRadius: 12,
-                  padding: 12,
-                  marginBottom: 10,
-                  border: "1px solid var(--border-subtle)",
-                  display: "flex",
-                  justifyContent: "space-between",
-                  gap: 12,
-                  flexWrap: "wrap",
-                }}
-              >
-                <div>
-                  <div style={{ fontWeight: 600 }}>{c.name}</div>
-                  {supportsClientDetails && (
-                    <div className="app-subtitle">
-                      {(c.company || "No company") + " • " + (c.email || "No email")}
+            {clients.map((c) => {
+              const summaryState = clientSummaries[c.id] ?? { status: "idle" as const };
+              const metrics = clientReviewMetrics[c.id];
+              const projectsCount = clientProjectCounts[c.id] ?? 0;
+              return (
+                <li
+                  key={c.id}
+                  className="card-muted"
+                  style={{
+                    borderRadius: 12,
+                    padding: 12,
+                    marginBottom: 10,
+                    border: "1px solid var(--border-subtle)",
+                    display: "flex",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ flex: "1 1 320px" }}>
+                    <div style={{ fontWeight: 600 }}>
+                      <Link href={`/clients/${c.id}`} style={{ color: "inherit", textDecoration: "none" }}>
+                        {c.name}
+                      </Link>
                     </div>
-                  )}
-                  <div className="app-subtitle">
-                    {new Date(c.created_at).toLocaleString()}
+                    {supportsClientDetails && (
+                      <div className="app-subtitle">
+                        {(c.company || "No company") + " | " + (c.email || "No email")}
+                      </div>
+                    )}
+                    <div className="app-subtitle">
+                      {new Date(c.created_at).toLocaleString()}
+                    </div>
+
+                    <div className="app-subtitle">
+                      Projects: {projectsCount}{" | "}
+                      Reviews: {reviewAnalyticsWarning || reviewAnalyticsError ? "N/A" : metrics ? metrics.total : reviewAnalyticsLoading ? "…" : 0}
+                      {" | "}
+                      Avg:{" "}
+                      {reviewAnalyticsWarning || reviewAnalyticsError
+                        ? "N/A"
+                        : metrics
+                          ? metrics.total > 0
+                            ? metrics.avg.toFixed(2)
+                            : "N/A"
+                          : reviewAnalyticsLoading
+                            ? "…"
+                            : "N/A"}
+                    </div>
+
+                    {!reviewAnalyticsWarning && !reviewAnalyticsError && metrics && (
+                      <div className="app-subtitle">
+                        {metrics.distribution.map((d) => `${d.rating}★: ${d.count}`).join(" | ")}
+                      </div>
+                    )}
+                    {supportsClientDetails && c.notes && (
+                      <p style={{ marginTop: 8, whiteSpace: "pre-wrap" }}>{c.notes}</p>
+                    )}
+
+                    {summaryState.status === "ready" && (
+                      <div style={{ marginTop: 10 }}>
+                        <div className="app-subtitle" style={{ marginBottom: 6 }}>
+                          Review summary
+                          {typeof summaryState.totalReviews === "number"
+                            ? ` (from ${summaryState.totalReviews} reviews)`
+                            : ""}
+                          {summaryState.model ? ` | ${summaryState.model}` : ""}
+                        </div>
+                        <pre style={{ margin: 0, whiteSpace: "pre-wrap", fontFamily: "inherit" }}>
+                          {summaryState.summary}
+                        </pre>
+                      </div>
+                    )}
+
+                    {summaryState.status === "error" && (
+                      <p className="text-danger" style={{ marginTop: 10 }}>
+                        {summaryState.error}
+                      </p>
+                    )}
                   </div>
-                  {supportsClientDetails && c.notes && (
-                    <p style={{ marginTop: 8, whiteSpace: "pre-wrap" }}>{c.notes}</p>
-                  )}
-                </div>
-                <button className="btn btn-ghost" type="button" onClick={() => void handleDeleteClient(c.id)}>
-                  Delete
-                </button>
-              </li>
-            ))}
+
+                  <div style={{ display: "flex", gap: 8, alignItems: "flex-start", flexWrap: "wrap" }}>
+                    <Link className="btn btn-ghost" href={`/clients/${c.id}`}>
+                      Open
+                    </Link>
+                    <button
+                      className="btn btn-ghost"
+                      type="button"
+                      onClick={() => void handleGenerateReviewsSummary(c.id)}
+                      disabled={summaryState.status === "loading"}
+                    >
+                      {summaryState.status === "loading" ? "Generating..." : "Pros/cons summary"}
+                    </button>
+                    <button className="btn btn-ghost" type="button" onClick={() => void handleDeleteClient(c.id)}>
+                      Delete
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
           </ul>
         )}
       </section>

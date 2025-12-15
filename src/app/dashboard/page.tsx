@@ -269,10 +269,13 @@ export default function DashboardPage() {
                 <Link href={`/projects/${p.id}`} style={{ fontWeight: "bold", color: "var(--text-main)" }}>
                   {p.name}
                 </Link>
-                <span style={{ opacity: 0.8 }}>– ({clientName})</span>
+                <span style={{ opacity: 0.8 }}>- ({clientName})</span>
                 <span style={{ opacity: 0.6, fontSize: "0.85rem" }}>
                   ({new Date(p.created_at).toLocaleString()})
                 </span>
+                <Link className="btn btn-ghost" href={`/projects/${p.id}/reviews`}>
+                  Reviews
+                </Link>
                 <button className="btn btn-ghost" type="button" onClick={() => void handleDeleteProject(p.id)}>
                   Delete
                 </button>
