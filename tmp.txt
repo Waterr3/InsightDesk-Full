@@ -1,0 +1,177 @@
+import { supabase } from "@/lib/supabaseClient";
+
+type Insight = {
+  id: string;
+  content: string;
+  status: string;
+  tags: string[] | null;
+  created_at: string;
+};
+
+function InvalidLink() {
+  return (
+    <div style={{ padding: "40px", maxWidth: "800px", margin: "0 auto", textAlign: "center" }}>
+      <h1>Link is invalid or disabled</h1>
+      <div style={{ marginTop: "24px", opacity: 0.7 }}>Powered by InsightDesk (dev mode)</div>
+    </div>
+  );
+}
+
+function FiltersClient({ initialInsights }: { initialInsights: Insight[] }) {
+  "use client";
+  const [statusFilter, setStatusFilter] = React.useState<string>("All");
+  const [textFilter, setTextFilter] = React.useState<string>("");
+
+  const statuses = React.useMemo(() => {
+    const unique = Array.from(new Set(initialInsights.map((i) => i.status).filter(Boolean)));
+    return ["All", ...unique];
+  }, [initialInsights]);
+
+  const filtered = React.useMemo(() => {
+    const text = textFilter.toLowerCase();
+    return initialInsights.filter((insight) => {
+      const statusMatch = statusFilter === "All" || insight.status === statusFilter;
+      const contentMatch =
+        text.length === 0 ||
+        insight.content.toLowerCase().includes(text) ||
+        (insight.tags ?? []).some((t) => t.toLowerCase().includes(text));
+      return statusMatch && contentMatch;
+    });
+  }, [initialInsights, statusFilter, textFilter]);
+
+  return (
+    <div style={{ marginTop: "12px" }}>
+      <div style={{ display: "flex", gap: "12px", alignItems: "center", marginBottom: "12px" }}>
+        <label>
+          Status:{" "}
+          <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+            {statuses.map((s) => (
+              <option key={s} value={s}>
+                {s}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+          Filter:
+          <input
+            type="text"
+            value={textFilter}
+            onChange={(e) => setTextFilter(e.target.value)}
+            placeholder="Filter..."
+            style={{ padding: "6px" }}
+          />
+        </label>
+      </div>
+
+      {filtered.length === 0 ? (
+        <p>No insights yet for this project.</p>
+      ) : (
+        <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "grid", gap: "12px" }}>
+          {filtered.map((insight) => (
+            <li
+              key={insight.id}
+              style={{ border: "1px solid #ddd", borderRadius: "8px", padding: "12px", background: "#fafafa" }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "6px" }}>
+                <span
+                  style={{
+                    padding: "2px 8px",
+                    borderRadius: "6px",
+                    background: "#eef",
+                    textTransform: "capitalize",
+                    fontSize: "0.85rem",
+                  }}
+                >
+                  {insight.status}
+                </span>
+                <span style={{ opacity: 0.7, fontSize: "0.85rem" }}>
+                  {new Date(insight.created_at).toLocaleString()}
+                </span>
+              </div>
+              <div style={{ marginBottom: "6px", fontSize: "0.9rem" }}>
+                {insight.tags && insight.tags.length > 0 ? (
+                  <span style={{ opacity: 0.8 }}>Tags: {insight.tags.join(", ")}</span>
+                ) : (
+                  <span style={{ opacity: 0.6 }}>No tags</span>
+                )}
+              </div>
+              <pre style={{ whiteSpace: "pre-wrap", margin: 0, fontFamily: "inherit" }}>{insight.content}</pre>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+export default async function SharePage({ params }: { params: { token: string } }) {
+  const token = params?.token;
+  if (!token) {
+    return <InvalidLink />;
+  }
+
+  const { data: project, error: projectError } = await supabase
+    .from("projects")
+    .select("id, name, created_at")
+    .eq("share_token", token)
+    .eq("share_enabled", true)
+    .single();
+
+  if (projectError || !project) {
+    return <InvalidLink />;
+  }
+
+  const { data: insightsData, error: insightsError } = await supabase
+    .from("insights")
+    .select("id, content, status, tags, created_at")
+    .eq("project_id", project.id)
+    .order("created_at", { ascending: false });
+
+  if (insightsError) {
+    console.error("Failed to load insights", insightsError);
+  }
+
+  const insights: Insight[] = insightsData ?? [];
+  const totalInsights = insights.length;
+  const lastActivity =
+    totalInsights === 0
+      ? "None yet"
+      : new Date(
+          insights.reduce(
+            (latest, curr) => (new Date(curr.created_at) > new Date(latest) ? curr.created_at : latest),
+            insights[0].created_at,
+          ),
+        ).toLocaleString();
+
+  return (
+    <div style={{ padding: "40px", maxWidth: "960px", margin: "0 auto" }}>
+      <header style={{ marginBottom: "12px" }}>
+        <h1 style={{ marginBottom: "4px" }}>{project.name}</h1>
+        <div style={{ opacity: 0.75 }}>
+          Created: {new Date(project.created_at).toLocaleString()} • Last activity: {lastActivity}
+        </div>
+      </header>
+
+      <section
+        style={{
+          border: "1px solid #ddd",
+          borderRadius: "8px",
+          padding: "12px",
+          display: "inline-block",
+          marginBottom: "16px",
+          background: "#f9f9f9",
+        }}
+      >
+        <div style={{ fontWeight: "bold" }}>Metrics</div>
+        <div>Insights: {totalInsights}</div>
+      </section>
+
+      <section style={{ marginTop: "8px" }}>
+        <h3>Filters</h3>
+        <FiltersClient initialInsights={insights} />
+      </section>
+    </div>
+  );
+}
+
