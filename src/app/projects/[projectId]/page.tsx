@@ -724,6 +724,20 @@ export default function ProjectPage() {
     }
   };
 
+  const getAccessToken = async () => {
+    const { data, error: sessionError } = await supabase.auth.getSession();
+    if (sessionError) {
+      throw new Error(sessionError.message);
+    }
+
+    const token = data.session?.access_token;
+    if (!token) {
+      throw new Error("Not authenticated");
+    }
+
+    return token;
+  };
+
   const handleToggleShare = async () => {
     if (!project) return;
 
@@ -740,9 +754,10 @@ export default function ProjectPage() {
         expiresAt = iso;
       }
 
+      const accessToken = await getAccessToken();
       const res = await fetch(`/api/projects/${project.id}/share`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}` },
         body: JSON.stringify({ enable, expiresAt }),
       });
       const json = (await res.json().catch(() => ({}))) as {
@@ -794,9 +809,10 @@ export default function ProjectPage() {
     setShareError(null);
     setShareLoading(true);
     try {
+      const accessToken = await getAccessToken();
       const res = await fetch(`/api/projects/${project.id}/share`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}` },
         body: JSON.stringify({ enable: true, regenerate: true }),
       });
       const json = (await res.json().catch(() => ({}))) as {
@@ -840,9 +856,10 @@ export default function ProjectPage() {
     setShareError(null);
     setShareLoading(true);
     try {
+      const accessToken = await getAccessToken();
       const res = await fetch(`/api/projects/${project.id}/share`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}` },
         body: JSON.stringify({ enable: true, expiresAt }),
       });
       const json = (await res.json().catch(() => ({}))) as {

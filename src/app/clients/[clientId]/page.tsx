@@ -355,7 +355,22 @@ export default function ClientDetailsPage() {
 
     setSummaryState({ status: "loading" });
     try {
-      const res = await fetch(`/api/clients/${clientId}/reviews-summary`, { method: "POST" });
+      const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+      if (sessionError) {
+        setSummaryState({ status: "error", error: sessionError.message });
+        return;
+      }
+
+      const token = sessionData.session?.access_token;
+      if (!token) {
+        setSummaryState({ status: "error", error: "Not authenticated." });
+        return;
+      }
+
+      const res = await fetch(`/api/clients/${clientId}/reviews-summary`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
       const json = (await res.json().catch(() => ({}))) as {
         summary?: string;
         model?: string;

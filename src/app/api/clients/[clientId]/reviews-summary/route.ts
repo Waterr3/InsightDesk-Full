@@ -1,7 +1,6 @@
 import OpenAI from "openai";
-import { cookies } from "next/headers";
 import { NextRequest, NextResponse } from "next/server";
-import { createRouteHandlerClient } from "@supabase/auth-helpers-nextjs";
+import { createClient } from "@supabase/supabase-js";
 import { getModelName } from "@/lib/modelName";
 
 type ReviewRow = {
@@ -29,8 +28,36 @@ function buildPrompt(reviews: ReviewRow[]) {
   ].join("\n");
 }
 
+function getBearerToken(req: Request) {
+  const header = req.headers.get("authorization") ?? req.headers.get("Authorization");
+  if (!header) return null;
+  const [type, token] = header.split(" ");
+  if (!type || type.toLowerCase() !== "bearer") return null;
+  if (!token) return null;
+  return token.trim();
+}
+
+function createSupabaseUserClient(token: string) {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  if (!url || !key) {
+    throw new Error("Missing NEXT_PUBLIC_SUPABASE_URL or NEXT_PUBLIC_SUPABASE_ANON_KEY");
+  }
+
+  return createClient(url, key, {
+    global: {
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    },
+    auth: {
+      persistSession: false,
+    },
+  });
+}
+
 export async function POST(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ clientId: string }> },
 ) {
   try {
@@ -39,21 +66,22 @@ export async function POST(
       return NextResponse.json({ error: "clientId is required" }, { status: 400 });
     }
 
-    const supabase = createRouteHandlerClient({ cookies });
-    const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
-    if (sessionError) {
-      return NextResponse.json({ error: "Unable to verify session" }, { status: 500 });
+    const token = getBearerToken(req);
+    if (!token) {
+      return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
     }
 
-    const session = sessionData.session;
-    if (!session?.user?.id) {
+    const supabase = createSupabaseUserClient(token);
+    const { data: userData, error: userError } = await supabase.auth.getUser(token);
+    const userId = userData.user?.id;
+    if (userError || !userId) {
       return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
     }
 
     const { data: projects, error: projectsError } = await supabase
       .from("projects")
       .select("id")
-      .eq("user_id", session.user.id)
+      .eq("user_id", userId)
       .eq("client_id", clientId);
 
     if (projectsError) {
@@ -71,7 +99,7 @@ export async function POST(
     const { data: reviewsData, error: reviewsError } = await supabase
       .from("reviews")
       .select("rating, content")
-      .eq("user_id", session.user.id)
+      .eq("user_id", userId)
       .in("project_id", projectIds)
       .order("created_at", { ascending: false })
       .limit(80);
@@ -124,4 +152,3 @@ export async function POST(
     );
   }
 }
-
